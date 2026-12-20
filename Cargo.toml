@@ -1,6 +1,6 @@
 [package]
 name = "rusthttp"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "A zero-dependency, synchronous HTTP/1.1 stack and web toolkit for Rust, with a classic Request/Response API in two flavours: explicit context or ambient (thread-local) access."
 license = "Unlicense"
