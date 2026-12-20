@@ -6,7 +6,6 @@ description = "A zero-dependency, synchronous HTTP/1.1 stack and web toolkit for
 license = "Unlicense"
 readme = "README.md"
 repository = "https://github.com/adriancs2/rusthttp"
-homepage = "https://github.com/adriancs2/rusthttp"
 documentation = "https://docs.rs/rusthttp"
 keywords = ["http", "web", "server", "zero-dependency", "sync"]
 categories = ["web-programming::http-server", "network-programming"]
