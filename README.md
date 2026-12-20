@@ -7,6 +7,8 @@ rusthttp gives you the web-development baseline and stops there: it parses HTTP 
 
 It follows the design of [cshttp](https://github.com/adriancs2/cshttp) (the C# version): three tiers, a classic `Request` / `Response` API, and synchronous handlers. The API comes in **two flavours**, and you choose.
 
+**Further reading:** [Specification and feature coverage (RFC 9112)](docs/specification.md) · [How rusthttp handles connections](docs/connection-handling.md)
+
 ---
 
 ## Contents
@@ -991,7 +993,7 @@ mod writer {
 5. **The first `flush()` fixes status, headers and cookies.** Later changes to them are ignored. HTTP/1.0 clients get close-delimited output instead of chunks.
 6. **Request bodies are read fully into memory** before your handler runs, up to `max_body_bytes` (default 30 MB).
 7. **Indexing never panics.** `form()["missing"]` is `""`; use `.get(key)` to tell missing from empty. Repeated keys: `get` returns the first, `get_values` returns all. Keys are case-insensitive.
-8. **Safety defaults.** Strict HTTP/1.1 parsing (request-smuggling patterns are rejected and the connection closed). Header values with CR/LF are dropped. Cookie values are encoded. `map_path` and static files refuse `..`. `PostedFile::file_name` is untrusted: use `safe_file_name()`. There's no HTTPS: put a reverse proxy (IIS, nginx, Caddy) in front for TLS.
+8. **Safety defaults.** Strict HTTP/1.1 parsing (request-smuggling patterns are rejected and the connection closed; the full rule list is in [Specification and feature coverage](docs/specification.md)). Header values with CR/LF are dropped. Cookie values are encoded. `map_path` and static files refuse `..`. `PostedFile::file_name` is untrusted: use `safe_file_name()`. There's no HTTPS: put a reverse proxy (IIS, nginx, Caddy) in front for TLS.
 9. **Long work belongs in a background job**, not in a request handler. See [the connection story](docs/connection-handling.md#9-the-fix-long-work-becomes-a-background-job) and `examples/background_jobs.rs`.
 
 ---
