@@ -12,8 +12,8 @@ It follows the design of [cshttp](https://github.com/adriancs2/cshttp) (the C# v
 ## Contents
 
 1. [Getting started](#1-getting-started)
-2. [Two flavours: explicit and ambient](#2-two-flavours-explicit-and-ambient)
-3. [Routing](#3-routing)
+2. [Accessing Request and Response: two patterns](#2-accessing-request-and-response-two-patterns)
+3. [Routing: yours, by design](#3-routing-yours-by-design)
 4. [Reading the request](#4-reading-the-request)
 5. [Writing the response](#5-writing-the-response)
 6. [Cookies](#6-cookies)
@@ -55,45 +55,157 @@ Run it and open `http://127.0.0.1:8080/?name=World`.
 
 ---
 
-## 2. Two flavours: explicit and ambient
+## 2. Accessing Request and Response: two patterns
 
-Both flavours use the same objects. Only the way your function reaches them differs.
+For every request, the server creates **one `HttpContext`**: the request, its response, and a small `items` map for your own per-request values. It exists only while your handler runs:
 
-### Explicit: the request and response are passed in
+```text
+bytes arrive ─► server builds HttpContext ─► your handler runs ─► response sent ─► HttpContext dropped
+                                              ▲ the context lives only here ▲
+```
 
-```rust,no_run
-use rusthttp::{HttpContext, HttpServer, ServerOptions};
+There are two ways for your code to reach that context. Both reach the **same object**; only the access path differs.
 
-fn main() -> std::io::Result<()> {
-    HttpServer::bind(ServerOptions::new("127.0.0.1:8080"))?.run(route)
+| | Pattern 1: ambient (implicit) | Pattern 2: explicit (parameter) |
+|---|---|---|
+| Handler | `fn page()` | `fn page(ctx: &mut HttpContext)` |
+| Read a form field | `Request::form("name")` | `ctx.request.form()["name"]` |
+| Write output | `Response::write("hi")` | `ctx.response.write("hi")` |
+| Feels like | ASP.NET Web Forms `HttpContext.Current`, classic ASP, PHP, cshttp | Rust, Go, Express, ASP.NET Core |
+
+### Pattern 1: ambient (implicit, global-style access)
+
+**How it works.** Just before the server calls an ambient handler, it puts that request's `HttpContext` into a **thread-local slot** of the worker thread running it. `Request::*` and `Response::*` read that slot. When the handler returns (or panics), the slot is cleared.
+
+The syntax looks global, but the storage isn't: each worker thread has its own slot. Two requests handled at the same moment by two workers each see only their own request, never each other's.
+
+The benefit: any function, at any depth, can reach the request without it being passed down.
+
+```rust
+use rusthttp::{ambient, HttpContext, Request, Response};
+
+fn profile_page() {
+    let user = current_user();                     // no parameters needed
+    Response::write(format!("Hello, {user}!"));
 }
 
-fn route(ctx: &mut HttpContext) {
-    let name = ctx.request.query_string()["name"].to_string();
-    ctx.response.write(format!("Hello, {name}!"));
+fn current_user() -> String {                      // deep helper, still sees the request
+    Request::cookie("user").unwrap_or_else(|| "guest".to_string())
+}
+
+let (mut ctx, out) = HttpContext::from_raw(b"GET /profile HTTP/1.1\r\nCookie: user=Ann\r\n\r\n").unwrap();
+ambient::enter(&mut ctx, profile_page);            // the server does this for you
+ctx.response.complete().unwrap();
+assert!(out.text().ends_with("Hello, Ann!"));
+```
+
+#### Caveat: the ambient context stays on the handler's thread
+
+Because the slot belongs to one thread, the context **does not travel** to other threads or to code that runs later:
+
+| Where your code runs | Ambient works? | Why |
+|---|---|---|
+| Plain function calls, any depth, during the handler | ✅ | same thread, slot is set |
+| After the handler has returned | ❌ | slot cleared, request is over |
+| `std::thread::spawn`, a thread pool, a background job | ❌ | different thread: `Request::*` **panics** with a clear message |
+| Threads from `std::thread::scope` inside the handler | ❌ | still different threads |
+| An async future you `block_on` **on the handler's thread** | ✅ while it stays on that thread | same thread |
+| A multi-threaded async runtime (e.g. Tokio) | ❌ don't rely on it | after an `.await` a task may resume on another thread |
+| Timers or callbacks that fire later | ❌ | different thread and/or after the request ended |
+
+This is the main difference from cshttp: .NET's `AsyncLocal` automatically flows into `Task.Run` and across `await`, and Rust has no equivalent. The rule is simple: **read what you need on the request thread, and hand copies to other threads.**
+
+```rust
+use rusthttp::{ambient, HttpContext, Request, Response};
+
+fn send_welcome() {
+    let user = Request::cookie("user").unwrap_or_default();   // 1. copy on the request thread
+
+    let worker = std::thread::spawn(move || {
+        // Request::cookie("user") here would panic: no current HttpContext on this thread.
+        assert!(!ambient::is_active());
+        format!("email queued for {user}")                     // 2. use the copy
+    });
+
+    Response::write(worker.join().unwrap());                  // 3. back on the request thread
+}
+
+let (mut ctx, out) = HttpContext::from_raw(b"GET / HTTP/1.1\r\nCookie: user=Ann\r\n\r\n").unwrap();
+ambient::enter(&mut ctx, send_welcome);
+ctx.response.complete().unwrap();
+assert!(out.text().ends_with("email queued for Ann"));
+```
+
+For long work handed to a background job, the same rule applies: put ids and values in the job, never the context. See [the connection story, section 9](docs/connection-handling.md#9-the-fix-long-work-becomes-a-background-job).
+
+Two more ambient notes:
+* Getters return **copies** (`String`, `NameValueCollection`, `PostedFile`). For a large upload, use `Request::save_file(...)` or borrow with `ambient::with(|ctx| ...)`.
+* Don't call `Request::*` inside an `ambient::with` closure: that would create two mutable references to one context, so it panics. Use the `ctx` the closure gives you.
+
+### Pattern 2: explicit (passed in as a parameter)
+
+**How it tracks the request.** Your handler receives `ctx: &mut HttpContext`, an **exclusive borrow** of that request's context. You pass `ctx` (or just `&ctx.request`) down to the functions that need it. Tracking is the call chain itself: whoever holds `ctx` is working on that request, and each function's signature shows what it touches.
+
+```rust
+use rusthttp::{HttpContext, HttpRequest};
+
+fn profile_page(ctx: &mut HttpContext) {
+    let user = current_user(&ctx.request);         // pass only what the helper needs
+    ctx.response.write(format!("Hello, {user}!"));
+}
+
+fn current_user(req: &HttpRequest) -> String {     // signature says: reads the request, writes nothing
+    req.cookies().get("user").unwrap_or("guest").to_string()
+}
+
+let (mut ctx, out) = HttpContext::from_raw(b"GET /profile HTTP/1.1\r\nCookie: user=Ann\r\n\r\n").unwrap();
+profile_page(&mut ctx);
+ctx.response.complete().unwrap();
+assert!(out.text().ends_with("Hello, Ann!"));
+```
+
+Because it's an exclusive borrow, the compiler guarantees **exactly one piece of code can write to the response at a time**, and **no code can keep the context after the request**. That's what makes the explicit pattern safe with threads.
+
+**Spawning a thread with the context doesn't compile.** A spawned thread may outlive the request, so the compiler refuses to let `ctx` into it:
+
+```rust,compile_fail
+use rusthttp::HttpContext;
+
+fn handler(ctx: &mut HttpContext) {
+    std::thread::spawn(move || {
+        ctx.response.write("too late"); // error: borrowed data escapes outside of function
+    });
 }
 ```
 
-### Ambient: `Request` and `Response` are always "the current one"
+**The fix is the same as pattern 1: copy out, work, write back.** Here three tasks run in parallel with scoped threads, which are guaranteed to finish before the handler returns:
 
-Like `HttpContext.Current` in ASP.NET Web Forms and cshttp. Handlers take no parameters.
+```rust
+use rusthttp::HttpContext;
 
-```rust,no_run
-use rusthttp::{Request, Response, WebApp};
+fn dashboard(ctx: &mut HttpContext) {
+    let user = ctx.request.query_string()["user"].to_string();       // copy out
 
-fn main() -> std::io::Result<()> {
-    WebApp::run(8080, route)
+    let (orders, messages) = std::thread::scope(|s| {
+        let a = s.spawn(|| format!("{user} has 3 orders"));           // borrow the copy
+        let b = s.spawn(|| format!("{user} has 2 messages"));
+        (a.join().unwrap(), b.join().unwrap())
+    });                                                               // all threads done here
+
+    ctx.response.write(format!("{orders}, {messages}"));              // write back
 }
 
-fn route() {
-    let name = Request::query("name");
-    Response::write(format!("Hello, {name}!"));
-}
+let (mut ctx, out) = HttpContext::from_raw(b"GET /?user=Ann HTTP/1.1\r\n\r\n").unwrap();
+dashboard(&mut ctx);
+ctx.response.complete().unwrap();
+assert!(out.text().ends_with("Ann has 3 orders, Ann has 2 messages"));
 ```
 
-### Mixing them
+`HttpContext` deliberately can't be shared between threads at all: one request is handled by one thread, start to finish.
 
-An explicit handler can run an ambient-style function, and an ambient handler can borrow the full context for a moment:
+### Mixing the two
+
+They share the same objects, so you can switch per function. An explicit handler can run an ambient-style function, and an ambient handler can borrow the full context for a moment:
 
 ```rust
 use rusthttp::{ambient, HttpContext, Request, Response};
@@ -116,39 +228,136 @@ ctx.response.complete().unwrap();
 assert!(out.text().ends_with("hello Ann"));
 ```
 
-### Which one?
+`examples/explicit_style.rs` and `examples/ambient_style.rs` are **the same app written in each pattern**. Read them side by side.
 
-| | Explicit `&mut HttpContext` | Ambient `Request::*` / `Response::*` |
+### After the request ends: there is no "null"
+
+Rust has no null references. Instead, once a request is finished, both patterns make the old request **unreachable**:
+
+| | Pattern 1: ambient | Pattern 2: explicit |
 |---|---|---|
-| Handler signature | `fn page(ctx: &mut HttpContext)` | `fn page()` |
-| Helper functions deep in your code | must receive `ctx` | can call `Request::form(..)` from anywhere |
-| What a function touches | visible in its signature | hidden |
-| Spawned threads | the compiler stops you sending `ctx` to a thread that may outlive the request | the context isn't visible there (clear panic) |
-| Reading values | borrows, no copying | owned copies |
-| Feels like | Rust, Go, Express | ASP.NET Web Forms, classic ASP, PHP, cshttp |
+| After the handler returns | `Request::*` **panics** ("no current HttpContext"); `ambient::try_with` returns **`None`**, the closest thing to null | keeping a reference **doesn't compile** |
+| In another thread | same as above | can't get there (doesn't compile) |
+| When it's detected | at run time | at compile time, before the program ever runs |
 
-`examples/explicit_style.rs` and `examples/ambient_style.rs` are **the same app written in each flavour**. Read them side by side.
+```rust
+use rusthttp::{ambient, HttpContext, Request};
+
+let (mut ctx, _out) = HttpContext::from_raw(b"GET /?q=1 HTTP/1.1\r\n\r\n").unwrap();
+
+let during = ambient::enter(&mut ctx, || ambient::try_with(|c| c.request.path()));
+let after = ambient::try_with(|c| c.request.path());
+
+assert_eq!(during.as_deref(), Some("/"));   // inside the request: the context is there
+assert_eq!(after, None);                    // request over: None, never a stale request
+```
+
+```rust,compile_fail
+use rusthttp::{HttpContext, HttpRequest};
+
+// Trying to keep the request beyond the handler: rejected by the compiler.
+fn keep(ctx: &mut HttpContext) -> &'static HttpRequest {
+    &ctx.request
+}
+```
+
+**When the client leaves early** (closes the tab mid-request), the context does *not* disappear: it stays valid until your handler returns, so your code never touches freed memory. What changes is that sending fails: `ctx.response.flush()` returns `Err`, and `ctx.response.is_client_disconnected()` becomes `true`. Check it in long loops and stop early:
+
+```rust,no_run
+use rusthttp::HttpContext;
+
+fn export(ctx: &mut HttpContext) {
+    for row in 0..1_000_000 {
+        ctx.response.write(format!("row {row}\n"));
+        if row % 1000 == 0 && ctx.response.flush().is_err() {
+            return; // the client is gone: stop working for nobody
+        }
+    }
+}
+```
 
 ---
 
-## 3. Routing
+## 3. Routing: yours, by design
 
-There's no router type: a `match` on the path is the router.
+rusthttp **does not route**. It gives you the path and the method, and you decide what runs. There is no router type, no route table, no attributes and no macros.
+
+That's deliberate:
+* **Routing is application style, not baseline.** MVC controllers, route tables, attribute routing and file-based routing are all valid choices; a baseline toolkit shouldn't pick one for you.
+* **One place, no magic.** Every URL your app answers is visible in one `match`. Nothing is registered at startup or discovered by reflection.
+* **Debuggable and fast.** It's ordinary code: step through it, put a breakpoint on a branch. Rust compiles a `match` on strings into direct comparisons.
+* **It's how cshttp works**, and how classic C# `switch` routers look:
+
+```csharp
+// C# (cshttp / ASP.NET Web Forms style)
+switch (Request.Path.ToLower())
+{
+    case "/":        HomePage();     break;
+    case "/login":   LoginPage();    break;
+    case "/logout":  Logout();       break;
+    default:         NotFoundPage(); break;
+}
+```
+
+```rust,no_run
+// Rust, ambient pattern: the same shape
+use rusthttp::{Request, Response, WebApp};
+
+fn main() -> std::io::Result<()> {
+    WebApp::run(8080, || match Request::path().to_ascii_lowercase().as_str() {
+        "/" => home_page(),
+        "/login" => login_page(),
+        "/logout" => logout(),
+        _ => not_found_page(),
+    })
+}
+
+fn home_page() { Response::write("home") }
+fn login_page() { Response::write("login") }
+fn logout() { Response::redirect("/") }
+fn not_found_page() {
+    Response::set_status_code(404);
+    Response::write("not found");
+}
+```
+
+### A fuller router: methods, parameters, areas, 404 and 405
+
+Rust's `match` can match the **method and the path segments together**, including segments captured as variables. One `match` covers what route tables usually do:
 
 ```rust
 use rusthttp::HttpContext;
 
 fn route(ctx: &mut HttpContext) {
-    let path = ctx.request.path();
-    match path.as_str() {
-        "/" => ctx.response.write("home"),
-        "/about" => ctx.response.write("about"),
-        p if p.starts_with("/member/") => {
-            match p["/member/".len()..].parse::<u64>() {
-                Ok(id) => ctx.response.write(format!("member {id}")),
-                Err(_) => not_found(ctx),
-            }
+    let method = ctx.request.http_method().to_string();
+    let path = ctx.request.path().to_ascii_lowercase();       // case-insensitive URLs
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+
+    match (method.as_str(), segments.as_slice()) {
+        ("GET", []) => ctx.response.write("home"),                        // "/"
+        ("GET", ["login"]) => ctx.response.write("login form"),            // "/login"
+        ("POST", ["login"]) => ctx.response.write("logging in"),
+        (_, ["login"]) => method_not_allowed(ctx, "GET, POST"),
+
+        ("GET", ["member", id]) => match id.parse::<u64>() {               // "/member/42"
+            Ok(id) => ctx.response.write(format!("member {id}")),
+            Err(_) => not_found(ctx),
+        },
+        ("GET", ["api", "members", id, "photos"]) => {                      // "/api/members/42/photos"
+            ctx.response.content_type = "application/json".to_string();
+            ctx.response.write(format!(r#"{{"member":"{id}","photos":[]}}"#));
         }
+
+        (_, ["admin", rest @ ..]) => admin_area(ctx, rest),                // everything under /admin/
+        _ => not_found(ctx),
+    }
+}
+
+/// A sub-router for one area of the site.
+fn admin_area(ctx: &mut HttpContext, rest: &[&str]) {
+    match rest {
+        [] => ctx.response.write("admin home"),
+        ["users"] => ctx.response.write("admin users"),
         _ => not_found(ctx),
     }
 }
@@ -158,13 +367,46 @@ fn not_found(ctx: &mut HttpContext) {
     ctx.response.write("Not found");
 }
 
-let (mut ctx, out) = HttpContext::from_raw(b"GET /member/42 HTTP/1.1\r\n\r\n").unwrap();
-route(&mut ctx);
-ctx.response.complete().unwrap();
-assert!(out.text().ends_with("member 42"));
+fn method_not_allowed(ctx: &mut HttpContext, allowed: &str) {
+    ctx.response.status_code = 405;
+    ctx.response.set_header("Allow", allowed);
+    ctx.response.write("Method not allowed");
+}
+
+// Try it:
+fn call(method: &str, url: &str) -> String {
+    let raw = format!("{method} {url} HTTP/1.1\r\n\r\n");
+    let (mut ctx, out) = HttpContext::from_raw(raw.as_bytes()).unwrap();
+    route(&mut ctx);
+    ctx.response.complete().unwrap();
+    let text = out.text();
+    let status = &text[9..12];
+    let body = text.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+    format!("{status} {body}")
+}
+assert_eq!(call("GET", "/"), "200 home");
+assert_eq!(call("GET", "/Login/"), "200 login form");                 // case and trailing slash ignored
+assert_eq!(call("DELETE", "/login"), "405 Method not allowed");
+assert_eq!(call("GET", "/member/42"), "200 member 42");
+assert_eq!(call("GET", "/member/abc"), "404 Not found");
+assert_eq!(call("GET", "/api/members/7/photos"), r#"200 {"member":"7","photos":[]}"#);
+assert_eq!(call("GET", "/admin/users"), "200 admin users");
+assert_eq!(call("GET", "/nowhere"), "404 Not found");
 ```
 
-Methods are checked the same way: `if !ctx.request.is_post() { ... }` or `match ctx.request.http_method() { "GET" => ..., "POST" => ..., _ => ... }`.
+What each piece does:
+
+| Technique | Example | Effect |
+|---|---|---|
+| Lowercase once | `path.to_ascii_lowercase()` | `/Login` and `/login` are the same page (skip this if a path segment is case-sensitive, like a username) |
+| Split into segments | `split('/').filter(..)` | `/login/` and `/login` match the same arm |
+| Match method + segments | `("POST", ["login"])` | different handlers for GET and POST of one URL |
+| Capture a segment | `["member", id]` | `id` is the text in that position; parse and validate it |
+| Catch-all arm | `(_, ["login"])` after the specific ones | 405 with an `Allow` header for unsupported methods |
+| Rest pattern | `["admin", rest @ ..]` | hands a whole area to a sub-router function |
+| Final `_` | `_ => not_found(ctx)` | the 404 page |
+
+Arms are tried **top to bottom**, so put specific routes before general ones, like `case` labels before `default`.
 
 ---
 
