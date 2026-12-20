@@ -7,7 +7,7 @@ rusthttp gives you the web-development baseline and stops there: it parses HTTP 
 
 It follows the design of [cshttp](https://github.com/adriancs2/cshttp) (the C# version): three tiers, a classic `Request` / `Response` API, and synchronous handlers. The API comes in **two flavours**, and you choose.
 
-**Further reading:** [Specification and feature coverage (RFC 9112)](docs/specification.md) · [How rusthttp handles connections](docs/connection-handling.md)
+**Further reading:** [Specification and feature coverage (RFC 9112)](docs/specification.md) · [How rusthttp handles connections](docs/connection-handling.md) · [Proposed web application architecture](docs/architecture.md)
 
 ---
 
