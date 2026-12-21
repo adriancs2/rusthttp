@@ -5,10 +5,10 @@
 //! [`HttpRequestHead`] plus the number of bytes consumed, or an error carrying the status
 //! code the server should answer with.
 
-use super::chars::{find, is_field_value_byte, is_token, latin1, trim_ows};
+use super::chars::{is_field_value_byte, is_target_byte, is_token, is_valid_host, latin1, trim_ows};
 use super::headers::HttpHeaders;
 
-/// Limits applied while parsing.
+/// Limits and strictness options applied while parsing.
 #[derive(Debug, Clone)]
 pub struct ParserOptions {
     /// Largest accepted request head (request line + headers). Larger → 431.
@@ -19,6 +19,10 @@ pub struct ParserOptions {
     pub max_headers: usize,
     /// Reject HTTP/1.1 requests without a `Host` header (RFC 9112 §3.2).
     pub require_host: bool,
+    /// Accept a bare LF as a line terminator. Off by default (strict CRLF guards against smuggling).
+    pub allow_bare_lf: bool,
+    /// Maximum number of leading empty lines ignored before the request line (RFC 9112 §2.2).
+    pub max_empty_lines: usize,
 }
 
 impl Default for ParserOptions {
@@ -28,6 +32,8 @@ impl Default for ParserOptions {
             max_target_bytes: 8 * 1024,
             max_headers: 100,
             require_host: true,
+            allow_bare_lf: false,
+            max_empty_lines: 8,
         }
     }
 }
@@ -97,45 +103,115 @@ fn err(status: u16, message: &'static str) -> ParseOutcome {
 
 /// Parses a request head from the start of `buf`.
 pub fn parse_head(buf: &[u8], opts: &ParserOptions) -> ParseOutcome {
-    // RFC 9112 §2.2: ignore empty lines received before the request line.
+    // RFC 9112 §2.2: ignore leading empty lines, capped to prevent leading-CRLF DoS.
     let mut start = 0;
-    while buf.len() >= start + 2 && buf[start] == b'\r' && buf[start + 1] == b'\n' {
-        start += 2;
+    let mut empties = 0;
+    loop {
+        if start >= buf.len() {
+            return ParseOutcome::Incomplete;
+        }
+        match buf[start] {
+            b'\r' => {
+                if start + 1 >= buf.len() {
+                    return ParseOutcome::Incomplete;
+                }
+                if buf[start + 1] != b'\n' {
+                    return err(400, "Bare CR in request head");
+                }
+                start += 2;
+            }
+            b'\n' => {
+                if !opts.allow_bare_lf {
+                    return err(400, "Bare LF in request head");
+                }
+                start += 1;
+            }
+            _ => break,
+        }
+        empties += 1;
+        if empties > opts.max_empty_lines {
+            return err(400, "Too many empty lines before the request line");
+        }
     }
 
-    let end = match find(buf, start, b"\r\n\r\n") {
-        Some(e) => e,
+    let available = buf.len() - start;
+    let scan_limit = available.min(opts.max_target_bytes + 64);
+    let first_lf = match buf[start..start + scan_limit].iter().position(|&b| b == b'\n') {
+        Some(rel) => start + rel,
         None => {
-            let pending = &buf[start..];
-            if pending.len() > opts.max_head_bytes {
-                return err(431, "Request header fields too large");
-            }
-            if find(pending, 0, b"\r\n").is_none() && pending.len() > opts.max_target_bytes + 32 {
+            if available > opts.max_target_bytes + 32 {
                 return err(414, "URI too long");
+            }
+            if available > opts.max_head_bytes {
+                return err(431, "Request header fields too large");
             }
             return ParseOutcome::Incomplete;
         }
     };
-    if end - start > opts.max_head_bytes {
+
+    // Locate the blank line ending the head.
+    let max_end = start + opts.max_head_bytes;
+    let mut p = first_lf + 1;
+    let head_end = loop {
+        if p >= buf.len() {
+            return if buf.len() > max_end {
+                err(431, "Request header fields too large")
+            } else {
+                ParseOutcome::Incomplete
+            };
+        }
+        match buf[p] {
+            b'\n' => {
+                if !opts.allow_bare_lf {
+                    return err(400, "Bare LF in request head");
+                }
+                break p + 1;
+            }
+            b'\r' => {
+                if p + 1 >= buf.len() {
+                    return if buf.len() > max_end {
+                        err(431, "Request header fields too large")
+                    } else {
+                        ParseOutcome::Incomplete
+                    };
+                }
+                if buf[p + 1] == b'\n' {
+                    break p + 2;
+                }
+                return err(400, "Bare CR in request head");
+            }
+            _ => {
+                let search_end = buf.len().min(max_end);
+                if p >= search_end {
+                    return err(431, "Request header fields too large");
+                }
+                match buf[p..search_end].iter().position(|&b| b == b'\n') {
+                    Some(rel) => p += rel + 1,
+                    None => {
+                        return if buf.len() > max_end {
+                            err(431, "Request header fields too large")
+                        } else {
+                            ParseOutcome::Incomplete
+                        };
+                    }
+                }
+            }
+        }
+    };
+    if head_end - start > opts.max_head_bytes {
         return err(431, "Request header fields too large");
     }
 
-    let head = &buf[start..end];
-    for (i, &b) in head.iter().enumerate() {
-        match b {
-            b'\r' if i + 1 >= head.len() || head[i + 1] != b'\n' => {
-                return err(400, "Bare CR in request head")
-            }
-            b'\n' if i == 0 || head[i - 1] != b'\r' => return err(400, "Bare LF in request head"),
-            0 => return err(400, "NUL byte in request head"),
-            _ => {}
-        }
+    if buf[start..head_end].contains(&0) {
+        return err(400, "NUL byte in request head");
     }
 
-    let lines = split_crlf(head);
-
     // ---- request line -------------------------------------------------------------------
-    let request_line = lines[0];
+    let req_line_end = match get_line_end(buf, start, first_lf, opts.allow_bare_lf) {
+        Ok(e) => e,
+        Err(e) => return e,
+    };
+    let request_line = &buf[start..req_line_end];
     let parts: Vec<&[u8]> = request_line.split(|&b| b == b' ').collect();
     if parts.len() != 3 {
         if request_line.len() > opts.max_target_bytes {
@@ -153,8 +229,11 @@ pub fn parse_head(buf: &[u8], opts: &ParserOptions) -> ParseOutcome {
     if t.len() > opts.max_target_bytes {
         return err(414, "URI too long");
     }
-    if t.iter().any(|&b| b <= 0x20 || b == 0x7f) {
+    if !t.iter().all(|&b| is_target_byte(b)) {
         return err(400, "Invalid character in request target");
+    }
+    if t.contains(&b'#') {
+        return err(400, "Fragment in request target");
     }
     let well_formed = v.len() == 8
         && v.starts_with(b"HTTP/")
@@ -185,14 +264,12 @@ pub fn parse_head(buf: &[u8], opts: &ParserOptions) -> ParseOutcome {
         split_target(&target)
     } else if let Some(rest) = strip_scheme(&target) {
         // absolute-form: http://host/path?query
-        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let end = rest.find(['/', '?']).unwrap_or(rest.len());
         let authority = &rest[..end];
-        // Drop deprecated userinfo ("user@host").
-        let host = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
-        if host.is_empty() {
-            return err(400, "Absolute-form target has an empty host");
+        if authority.is_empty() || authority.contains('@') {
+            return err(400, "Invalid authority in absolute-form target");
         }
-        target_authority = Some(host.to_string());
+        target_authority = Some(authority.to_string());
         let rest = &rest[end..];
         if rest.starts_with('/') {
             split_target(rest)
@@ -201,16 +278,28 @@ pub fn parse_head(buf: &[u8], opts: &ParserOptions) -> ParseOutcome {
         } else {
             ("/".to_string(), String::new())
         }
+    } else if method == "CONNECT" {
+        return err(501, "CONNECT is not supported");
     } else {
         return err(400, "Invalid request target");
     };
 
     // ---- header fields ------------------------------------------------------------------
     let mut headers = HttpHeaders::new();
-    for line in &lines[1..] {
-        if line.is_empty() {
-            return err(400, "Malformed header block");
+    let mut line_start = first_lf + 1;
+    loop {
+        let lf = match buf[line_start..head_end].iter().position(|&b| b == b'\n') {
+            Some(rel) => line_start + rel,
+            None => return err(400, "Malformed header block"),
+        };
+        let line_end = match get_line_end(buf, line_start, lf, opts.allow_bare_lf) {
+            Ok(e) => e,
+            Err(e) => return e,
+        };
+        if line_end == line_start {
+            break; // blank line
         }
+        let line = &buf[line_start..line_end];
         if line[0] == b' ' || line[0] == b'\t' {
             return err(400, "Obsolete line folding is not allowed");
         }
@@ -231,6 +320,7 @@ pub fn parse_head(buf: &[u8], opts: &ParserOptions) -> ParseOutcome {
             return err(431, "Too many header fields");
         }
         headers.add(latin1(name), latin1(value));
+        line_start = lf + 1;
     }
 
     // ---- Host ---------------------------------------------------------------------------
@@ -250,6 +340,9 @@ pub fn parse_head(buf: &[u8], opts: &ParserOptions) -> ParseOutcome {
         }
         None => headers.get("host").unwrap_or("").to_string(),
     };
+    if !is_valid_host(&host) {
+        return err(400, "Invalid Host header");
+    }
 
     // ---- body framing (request smuggling rules, RFC 9112 §6) ----------------------------
     let has_te = headers.contains("transfer-encoding");
@@ -272,9 +365,6 @@ pub fn parse_head(buf: &[u8], opts: &ParserOptions) -> ParseOutcome {
         if version_minor == 0 {
             return err(400, "Transfer-Encoding is not allowed in HTTP/1.0");
         }
-        // §6.3 rule 4: if chunked is not the final coding, the length cannot be determined:
-        // 400 and close. §6.1: chunked must not be applied more than once. Valid framing with a
-        // coding we cannot decode (e.g. "gzip, chunked") is 501 (RFC 9110 §15.6.2).
         if codings.last().map(String::as_str) != Some("chunked") {
             return err(400, "chunked is not the final transfer coding");
         }
@@ -318,7 +408,7 @@ pub fn parse_head(buf: &[u8], opts: &ParserOptions) -> ParseOutcome {
 
     let mut expect_continue = false;
     if let Some(e) = headers.get("expect") {
-        if e.eq_ignore_ascii_case("100-continue") {
+        if e.trim().eq_ignore_ascii_case("100-continue") {
             expect_continue = version_minor == 1;
         } else {
             return err(417, "Expectation failed");
@@ -338,25 +428,22 @@ pub fn parse_head(buf: &[u8], opts: &ParserOptions) -> ParseOutcome {
             body_kind,
             expect_continue,
         },
-        consumed: end + 4,
+        consumed: head_end,
     }
 }
 
-fn split_crlf(head: &[u8]) -> Vec<&[u8]> {
-    let mut lines = Vec::new();
-    let mut s = 0;
-    let mut i = 0;
-    while i + 1 < head.len() {
-        if head[i] == b'\r' && head[i + 1] == b'\n' {
-            lines.push(&head[s..i]);
-            i += 2;
-            s = i;
-        } else {
-            i += 1;
-        }
+fn get_line_end(buf: &[u8], line_start: usize, lf: usize, allow_bare_lf: bool) -> Result<usize, ParseOutcome> {
+    let line_end = if lf > line_start && buf[lf - 1] == b'\r' {
+        lf - 1
+    } else if allow_bare_lf {
+        lf
+    } else {
+        return Err(err(400, "Bare LF in request head"));
+    };
+    if buf[line_start..line_end].contains(&b'\r') {
+        return Err(err(400, "Bare CR in request head"));
     }
-    lines.push(&head[s..]);
-    lines
+    Ok(line_end)
 }
 
 fn split_target(t: &str) -> (String, String) {

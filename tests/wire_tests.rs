@@ -74,11 +74,14 @@ fn absolute_form_host_overrides_host_header() {
     assert_eq!(h.headers.get("host"), Some("real.example:8080"));
     assert_eq!(h.headers.get_all("host").count(), 1);
 
-    // Query directly after the authority, uppercase scheme, deprecated userinfo dropped.
-    let (h, _) = complete(b"GET HTTP://user:pw@a.example?x=1 HTTP/1.1\r\nHost: b\r\n\r\n");
+    // Query directly after the authority, uppercase scheme.
+    let (h, _) = complete(b"GET HTTP://a.example?x=1 HTTP/1.1\r\nHost: b\r\n\r\n");
     assert_eq!(h.host, "a.example");
     assert_eq!(h.path, "/");
     assert_eq!(h.query, "x=1");
+
+    // Deprecated userinfo (@) in absolute-form is rejected (RFC 9110 §4.2.4).
+    assert_eq!(status(b"GET http://user:pw@a.example/p HTTP/1.1\r\nHost: b\r\n\r\n"), 400);
 
     // An empty host is invalid; HTTP/1.1 still requires a Host header.
     assert_eq!(status(b"GET http:///p HTTP/1.1\r\nHost: x\r\n\r\n"), 400);
@@ -194,9 +197,39 @@ fn expect_header() {
 }
 
 #[test]
-fn leading_empty_lines_are_ignored() {
+fn leading_empty_lines_are_ignored_up_to_limit() {
     let (h, _) = complete(b"\r\n\r\nGET / HTTP/1.1\r\nHost: x\r\n\r\n");
     assert_eq!(h.method, "GET");
+    // More than 8 leading empty lines are rejected (leading-CRLF DoS protection).
+    assert_eq!(
+        status(b"\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\nGET / HTTP/1.1\r\nHost: x\r\n\r\n"),
+        400
+    );
+}
+
+#[test]
+fn strict_rfc9112_edge_cases() {
+    // Fragment '#' in request target is rejected.
+    assert_eq!(status(b"GET /a#frag HTTP/1.1\r\nHost: x\r\n\r\n"), 400);
+    // Invalid Host header characters are rejected; IPv6 literal is accepted.
+    assert_eq!(status(b"GET / HTTP/1.1\r\nHost: bad host\r\n\r\n"), 400);
+    assert_eq!(status(b"GET / HTTP/1.1\r\nHost: a/b\r\n\r\n"), 400);
+    assert_eq!(status(b"GET / HTTP/1.1\r\nHost: a@b\r\n\r\n"), 400);
+    let (h, _) = complete(b"GET / HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n");
+    assert_eq!(h.host, "[::1]:8080");
+    // CONNECT returns 501 Not Implemented.
+    assert_eq!(status(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"), 501);
+    // Optional allow_bare_lf switch (strict false by default).
+    let mut lenient = opts();
+    lenient.allow_bare_lf = true;
+    match parse_head(b"GET / HTTP/1.1\nHost: x\n\n", &lenient) {
+        ParseOutcome::Complete { head, .. } => assert_eq!(head.host, "x"),
+        other => panic!("expected Complete with allow_bare_lf, got {other:?}"),
+    }
+    // Response header safety rejects control chars (< 0x20 except HTAB) and 0x7F.
+    assert!(rusthttp::wire::writer::is_valid_header_value("ok\tvalue"));
+    assert!(!rusthttp::wire::writer::is_valid_header_value("bad\x01val"));
+    assert!(!rusthttp::wire::writer::is_valid_header_value("bad\x7fval"));
 }
 
 // ---- chunked ------------------------------------------------------------------------------
@@ -233,6 +266,9 @@ fn chunked_rejects_malformed() {
     assert!(ChunkedDecoder::new().feed(b"3\r\nabcX", &mut out).is_err());
     assert!(ChunkedDecoder::new().feed(b"3\nabc", &mut out).is_err());
     assert!(ChunkedDecoder::new().feed(b"ffffffffffffffffff\r\n", &mut out).is_err());
+    // Control char in chunk extension and invalid trailer field.
+    assert!(ChunkedDecoder::new().feed(b"5;a\x01\r\n", &mut out).is_err());
+    assert!(ChunkedDecoder::new().feed(b"0\r\nBad Trailer\x01\r\n\r\n", &mut out).is_err());
 }
 
 #[test]

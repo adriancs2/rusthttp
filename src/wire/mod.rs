@@ -10,7 +10,7 @@ pub mod headers;
 pub mod parser;
 pub mod writer;
 
-pub use chunked::ChunkedDecoder;
+pub use chunked::{ChunkedDecoder, ChunkedStep};
 pub use date::http_date;
 pub use headers::HttpHeaders;
 pub use parser::{parse_head, BodyKind, HttpRequestHead, ParseError, ParseOutcome, ParserOptions};

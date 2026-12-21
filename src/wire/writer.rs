@@ -1,6 +1,6 @@
 //! Response-head serialisation.
 
-use super::chars::is_token;
+use super::chars::{is_safe_field_value, is_token};
 use super::headers::HttpHeaders;
 
 /// Standard reason phrase for a status code ("" when unknown).
@@ -47,9 +47,9 @@ pub fn is_valid_header_name(name: &str) -> bool {
     is_token(name.as_bytes())
 }
 
-/// Rejects CR, LF and NUL, the characters that would allow header injection.
+/// Rejects CR, LF, NUL, DEL and all other control characters except HTAB.
 pub fn is_valid_header_value(value: &str) -> bool {
-    !value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+    is_safe_field_value(value)
 }
 
 /// Writes `HTTP/1.1 <status> <reason>`, the headers and the blank line.

@@ -42,7 +42,7 @@ This page lists what is implemented and how. Every rule marked ✅ is covered by
 | §3.2.1 | origin-form: `/path?query` | ✅ |
 | §3.2.2 | absolute-form: `http://host/path?query` is accepted | ✅ |
 | §3.2.2 | With absolute-form, the target's host replaces the received `Host` header | ✅ exposed as `request.host()`; the `Host` header is replaced too |
-| §3.2.3 | authority-form (`CONNECT`) | not implemented: `400` |
+| §3.2.3 | authority-form (`CONNECT`) | not implemented: `501` |
 | §3.2.4 | asterisk-form `*` only for `OPTIONS` | ✅ other methods get `400` |
 | §3.2 | HTTP/1.1 request without `Host`, or with several `Host` fields | ✅ `400` |
 
@@ -145,7 +145,7 @@ The RFC lets recipients be lenient in a few places. rusthttp chooses the strict 
 
 | Feature | Behaviour |
 |---|---|
-| `CONNECT` / authority-form targets (§3.2.3) | `400` |
+| `CONNECT` / authority-form targets (§3.2.3) | `501` |
 | `Upgrade` and `101 Switching Protocols` (WebSocket, h2c) | not supported; requests are handled as normal HTTP/1.1 |
 | Transfer codings other than `chunked` (`gzip`, `deflate`, …) | `501` |
 | Response trailer fields | not sent |
