@@ -184,7 +184,7 @@ A queue where some people wait is better than a crowd where nobody gets served.
 
 If the work is mostly *waiting* (a database query, a payment API, a file on a network drive), you might think: "waiting is free, let everything in." But the thing being waited **on** isn't free.
 
-* A database has a limited connection pool and a limited number of queries it can run well at once. 2,000 simultaneous queries make every query slow, lock tables longer, and can bring down **every other app** sharing that database.
+* A database has a limited connection pool and a limited number of queries it can run well at once. If the database offers 128 connections, then even on an asynchronous server accepting thousands of requests, that 128-connection pool simply becomes the new dam. Pushing 2,000 simultaneous queries through makes every query slow, locks tables longer, and can bring down **every other app** sharing that database.
 * An external API has rate limits. Flooding it gets you throttled, blocked, or billed.
 * The flood doesn't disappear when it gets past your front gate. **If it doesn't flood your app, it floods whatever your app calls.**
 
@@ -357,7 +357,11 @@ One warning: don't start a **new** thread per job (`std::thread::spawn` inside t
 
 ### "Shouldn't I just use an async framework instead?"
 
-Use one if you need **many thousands of simultaneous long-lived connections** (chat, live dashboards, streaming), or if your app spends most of its time waiting on I/O at very high concurrency. Async makes *waiting* cheaper. It doesn't make *work* faster, and it doesn't come with a dam: without explicit limits, an async server lets the flood straight into your app. Whatever you use, the questions are the same: how long does the work take, what does it depend on, and where does the queue form when demand exceeds capacity?
+Use one if your app relies heavily on **Server-Sent Events (SSE), WebSockets, or many simultaneous long-lived streams** (chat, live dashboards), or if it fans out I/O at very high concurrency. Each open SSE stream in rusthttp holds one of the HTTP workers until the stream closes, so an application built around thousands of concurrent SSE connections is the wrong fit for rusthttp and belongs on an async server.
+
+For normal web requests and slow multi-step tasks (such as a database query, PDF generation, and cloud storage upload taking more than 5 seconds), good UX already pushes you to return `202` ("in progress") immediately and move the work to a background worker, even in an async framework. Once the HTTP layer only queues the job and answers short status polls, sync and async behave essentially the same: both finish the HTTP request in microseconds and free the worker right away.
+
+Async makes *waiting* cheaper. It doesn't make *work* faster, and it doesn't come with a dam: without explicit limits, an async server lets the flood straight into your app. Whatever you use, the questions are the same: how long does the work take, what does it depend on, and where does the queue form when demand exceeds capacity?
 
 ---
 
