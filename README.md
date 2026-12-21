@@ -12,6 +12,7 @@ It follows the design of [cshttp](https://github.com/adriancs2/cshttp) (the C# v
 - [Specification and feature coverage (RFC 9112)](docs/specification.md)
 - [How rusthttp handles connections](docs/connection-handling.md)
 - [Proposed web application architecture](docs/architecture.md)
+- [Server-Sent Events](docs/server-sent-events.md)
 
 ---
 
@@ -593,6 +594,8 @@ fn progress(ctx: &mut HttpContext) {
 
 After the first `flush()`, status, headers and cookies are already sent; changing them has no effect.
 
+A streaming handler keeps its worker busy until it returns. For Server-Sent Events, see [Server-Sent Events with rusthttp](docs/server-sent-events.md).
+
 ---
 
 ## 9. Static files
@@ -1014,7 +1017,7 @@ It covers, in plain terms: how the acceptor, the parking lot and the 64 workers 
 
 On purpose, to keep the baseline small: routing tables, templates, sessions, authentication, ORM, middleware pipelines, dependency injection, async handlers.
 
-Not yet: HTTPS, HTTP/2, WebSockets, streaming request bodies, multi-range responses, `X-Forwarded-*` handling, compression.
+Not yet: HTTPS, HTTP/2, WebSockets, an SSE stream hub (streams that don't hold a worker), streaming request bodies, multi-range responses, `X-Forwarded-*` handling, compression.
 
 ---
 
