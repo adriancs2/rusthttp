@@ -81,7 +81,8 @@ mod sys {
     type NFds = std::os::raw::c_uint;
 
     extern "C" {
-        fn poll(fds: *mut PollFd, nfds: NFds, timeout: c_int) -> c_int;
+        #[link_name = "poll"]
+        fn c_poll(fds: *mut PollFd, nfds: NFds, timeout: c_int) -> c_int;
     }
 
     impl PollFd {
@@ -94,11 +95,11 @@ mod sys {
         }
     }
 
-    pub fn poll_fds(fds: &mut [PollFd], timeout_ms: i32) -> io::Result<usize> {
+    pub fn poll(fds: &mut [PollFd], timeout_ms: i32) -> io::Result<usize> {
         loop {
             // SAFETY: `fds` is a valid, exclusively borrowed array of `struct pollfd` for the
             // whole call, and its length is passed alongside it.
-            let r = unsafe { poll(fds.as_mut_ptr(), fds.len() as NFds, timeout_ms) };
+            let r = unsafe { c_poll(fds.as_mut_ptr(), fds.len() as NFds, timeout_ms) };
             if r >= 0 {
                 return Ok(r as usize);
             }
@@ -108,8 +109,6 @@ mod sys {
             }
         }
     }
-
-    pub use poll_fds as poll;
 }
 
 pub use sys::PollFd;
