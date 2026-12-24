@@ -624,10 +624,11 @@ pub fn mutating(ctx: &HttpContext) -> Result<User, ApiError> {
 ## 13. Caching headers
 
 | Response | `Cache-Control` | Paired with |
-|---|---|---|
-| Public HTML pages | `no-cache` | `ETag`; `If-None-Match` answered with `304` |
-| Static files (CSS, JavaScript, images) | `no-cache` | `ETag` and `Last-Modified`, already sent by rusthttp's static file server |
-| Signed-in pages, forms, API responses, 404 pages, redirects | `no-store` | |
+| :--- | :--- | :--- |
+| Public-facing HTML pages | `no-cache` | `ETag` (hash of rendered HTML) -> `If-None-Match` answered with `304 Not Modified` |
+| Versioned static files (`.css`, `.js` with `?v=...`) and images | `public, max-age=31536000, immutable` | Versioned URLs via `StaticAsset` (`?v=timestamp`) |
+| Unversioned static files (e.g., `/favicon.ico`, direct images) | `public, no-cache` | Revalidates on change while allowing public caching |
+| Admin pages, APIs, dynamic forms, 404s, redirects | `no-store` | (none) |
 
 **Decide in one place.** The router calls `apply_cache_control` after every handler. Pages that are safe to cache opt in (by calling `send_public_html`); everything else defaults to `no-store`, which is the safe choice for new pages:
 
