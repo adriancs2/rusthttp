@@ -116,6 +116,50 @@ fn map_path_stays_inside_content_root() {
     let root = req.content_root().to_path_buf();
     assert_eq!(req.map_path("~/App_Data/x.db"), root.join("App_Data").join("x.db"));
     assert_eq!(req.map_path("/../../etc/passwd"), root.join("etc").join("passwd"));
+    // ".." is dropped, not followed: a public folder cannot lead to a private one.
+    assert_eq!(req.map_path("/js/../app_data/x.json"), root.join("js").join("app_data").join("x.json"));
+}
+
+#[test]
+#[cfg(windows)]
+fn map_path_drops_drive_letters_anywhere() {
+    let req = HttpRequest::parse(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+    let root = req.content_root().to_path_buf();
+    // Pushing "D:" onto a PathBuf would replace everything before it.
+    for p in ["/js/D:/secret.txt", "~/D:/secret.txt", "/js/D:secret.txt", "D:\\secret.txt", "/js\\D:\\secret.txt"] {
+        assert!(req.map_path(p).starts_with(&root), "{p} -> {:?}", req.map_path(p));
+    }
+}
+
+#[test]
+fn managed_headers_are_sent_once() {
+    let (mut ctx, out) = HttpContext::from_raw(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+    ctx.response.cache_control = Some("private".to_string());
+    ctx.response.set_header("content-type", "application/json");
+    ctx.response.set_header("Cache-Control", "no-store");
+    ctx.response.set_header("Server", "mine");
+    ctx.response.write("{}");
+    assert_eq!(ctx.response.content_type, "application/json");
+    ctx.response.complete().unwrap();
+    let text = out.text().to_ascii_lowercase();
+    for (name, value) in [("content-type", "application/json"), ("cache-control", "no-store"), ("server", "mine")] {
+        assert_eq!(text.matches(&format!("\r\n{name}: ")).count(), 1, "{name}: {text}");
+        assert!(text.contains(&format!("\r\n{name}: {value}\r\n")), "{name}: {text}");
+    }
+}
+
+#[test]
+fn short_file_closes_the_connection() {
+    let file = std::env::temp_dir().join(format!("rusthttp-short-{}", std::process::id()));
+    std::fs::write(&file, b"0123456789").unwrap();
+    let (mut ctx, _out) = HttpContext::from_raw(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+    ctx.response.transmit_file(&file).unwrap();
+    assert!(ctx.response.keep_alive());
+    // Fewer bytes than the announced Content-Length: the client must not wait for the rest.
+    let (mut ctx, _out) = HttpContext::from_raw(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+    ctx.response.transmit_file_range(&file, 0, 100).unwrap();
+    assert!(!ctx.response.keep_alive());
+    let _ = std::fs::remove_file(file);
 }
 
 #[test]

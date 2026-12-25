@@ -610,7 +610,7 @@ options.static_root = Some("wwwroot".into()); // /css/site.css → wwwroot/css/s
 HttpServer::bind(options).unwrap().run(|ctx| ctx.response.write("dynamic page")).unwrap();
 ```
 
-`WebApp::run` does this automatically when a `wwwroot` folder exists. Files get `ETag`, `Last-Modified`, `304 Not Modified` and byte ranges (`206` / `416`). Paths with `..`, drive letters or backslashes are refused. From a handler: `rusthttp::web::static_files::serve_file(ctx, path)`.
+`WebApp::run` does this automatically when a `wwwroot` folder exists. Files get `ETag`, `Last-Modified`, `304 Not Modified` and byte ranges (`206` / `416`). Paths with `..`, drive letters or backslashes are refused, and so are files and folders whose name starts with `.` (`.env`, `.git`), except `.well-known`. Keep only public files in this folder. From a handler: `rusthttp::web::static_files::serve_file(ctx, path)`.
 
 ---
 

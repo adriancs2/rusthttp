@@ -9,6 +9,9 @@ use std::time::UNIX_EPOCH;
 
 /// Serves the request path from `root` if it names an existing file. Returns `true` when a
 /// response was produced. Only GET and HEAD are considered.
+///
+/// Files and folders whose name starts with `.` (`.env`, `.git`) are not served, except
+/// `.well-known`. On Windows, files with the hidden or system attribute are not served either.
 pub fn try_serve(ctx: &mut HttpContext, root: &Path) -> bool {
     if !(ctx.request.is_get() || ctx.request.is_head()) {
         return false;
@@ -16,7 +19,7 @@ pub fn try_serve(ctx: &mut HttpContext, root: &Path) -> bool {
     let Some(path) = safe_join(root, ctx.request.raw_path()) else {
         return false;
     };
-    if !path.is_file() {
+    if is_hidden(root, &path) || !path.is_file() {
         return false;
     }
     if serve_file(ctx, &path).is_err() && !ctx.response.headers_written() {
@@ -27,8 +30,29 @@ pub fn try_serve(ctx: &mut HttpContext, root: &Path) -> bool {
     true
 }
 
+fn is_hidden(root: &Path, path: &Path) -> bool {
+    let dot = path.strip_prefix(root).unwrap_or(path).components().any(|c| {
+        let name = c.as_os_str().to_string_lossy();
+        name.starts_with('.') && name != ".well-known"
+    });
+    dot || has_hidden_attribute(path)
+}
+
+#[cfg(windows)]
+fn has_hidden_attribute(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const HIDDEN_OR_SYSTEM: u32 = 0x2 | 0x4;
+    std::fs::metadata(path).is_ok_and(|m| m.file_attributes() & HIDDEN_OR_SYSTEM != 0)
+}
+
+#[cfg(not(windows))]
+fn has_hidden_attribute(_path: &Path) -> bool {
+    false
+}
+
 /// Joins a URL path onto `root`, refusing anything that could leave it
-/// (`..`, absolute paths, drive letters, backslashes, NUL).
+/// (`..`, absolute paths, drive letters, backslashes, NUL, and names ending with a dot or
+/// space, which Windows silently strips).
 pub fn safe_join(root: &Path, url_path: &str) -> Option<PathBuf> {
     let decoded = url_path_decode(url_path);
     if decoded.contains('\0') || decoded.contains('\\') || decoded.contains(':') {
@@ -41,7 +65,7 @@ pub fn safe_join(root: &Path, url_path: &str) -> Option<PathBuf> {
     let mut out = root.to_path_buf();
     for comp in Path::new(rel).components() {
         match comp {
-            Component::Normal(seg) => out.push(seg),
+            Component::Normal(seg) if !seg.to_string_lossy().ends_with(['.', ' ']) => out.push(seg),
             _ => return None,
         }
     }

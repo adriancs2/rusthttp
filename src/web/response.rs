@@ -167,16 +167,27 @@ impl HttpResponse {
     /// Sets a header, replacing earlier values. Ignored once headers are sent.
     ///
     /// `Content-Length`, `Transfer-Encoding` and `Connection` are managed by the response and
-    /// are ignored here.
+    /// are ignored here. `Content-Type` sets the `content_type` field.
     pub fn set_header(&mut self, name: &str, value: impl Into<String>) {
-        if !self.headers_written {
+        if self.headers_written {
+            return;
+        }
+        if name.eq_ignore_ascii_case("content-type") {
+            self.content_type = value.into();
+        } else {
             self.headers.set(name, value);
         }
     }
 
     /// Adds a header, keeping earlier values. Ignored once headers are sent.
+    /// `Content-Type` sets the `content_type` field.
     pub fn append_header(&mut self, name: &str, value: impl Into<String>) {
-        if !self.headers_written {
+        if self.headers_written {
+            return;
+        }
+        if name.eq_ignore_ascii_case("content-type") {
+            self.content_type = value.into();
+        } else {
             self.headers.add(name, value);
         }
     }
@@ -318,6 +329,10 @@ impl HttpResponse {
             self.send_head(Some(pre.len() as u64 + length))?;
             let send_body = !self.opts.head_request && self.body_allowed();
             if send_body {
+                // The connection can only be reused once every announced byte was sent (the
+                // file may be shorter than expected, or reading it may fail).
+                let keep_alive = std::mem::replace(&mut self.keep_alive, false);
+                let mut left = length;
                 self.raw_write(&pre)?;
                 loop {
                     let n = reader.read(&mut chunk)?;
@@ -325,7 +340,9 @@ impl HttpResponse {
                         break;
                     }
                     self.raw_write(&chunk[..n])?;
+                    left -= n as u64;
                 }
+                self.keep_alive = keep_alive && left == 0;
             }
             self.completed = true;
             self.flush_out()
@@ -402,8 +419,11 @@ impl HttpResponse {
 
     fn send_head(&mut self, content_length: Option<u64>) -> io::Result<()> {
         let mut h = HttpHeaders::new();
+        // A header the application set itself wins over the built-in one.
         if let Some(s) = &self.opts.server_header {
-            h.add("Server", s.clone());
+            if !self.headers.contains("Server") {
+                h.add("Server", s.clone());
+            }
         }
         h.add("Date", http_date(SystemTime::now()));
         if self.body_allowed() {
@@ -417,7 +437,9 @@ impl HttpResponse {
             }
         }
         if let Some(cc) = &self.cache_control {
-            h.add("Cache-Control", cc.clone());
+            if !self.headers.contains("Cache-Control") {
+                h.add("Cache-Control", cc.clone());
+            }
         }
         for (name, value) in self.headers.iter() {
             let managed = name.eq_ignore_ascii_case("content-length")

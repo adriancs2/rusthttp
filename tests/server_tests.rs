@@ -364,6 +364,53 @@ fn static_files_etag_and_range() {
 }
 
 #[test]
+fn private_files_cannot_be_reached() {
+    let dir = std::env::temp_dir().join(format!("rusthttp-private-{}", std::process::id()));
+    for d in ["wwwroot/js", "wwwroot/.git", "wwwroot/.well-known", "app_data"] {
+        std::fs::create_dir_all(dir.join(d)).unwrap();
+    }
+    std::fs::write(dir.join("wwwroot/js/site.js"), "ok").unwrap();
+    std::fs::write(dir.join("wwwroot/.well-known/token"), "ok").unwrap();
+    for f in ["app_data/config.json", "wwwroot/.env", "wwwroot/.git/config", "wwwroot/js/.hidden.js"] {
+        std::fs::write(dir.join(f), "TOP SECRET").unwrap();
+    }
+
+    let mut o = test_options();
+    o.content_root = dir.clone();
+    o.static_root = Some(dir.join("wwwroot"));
+    let h = HttpServer::bind(o).unwrap().start(|ctx| {
+        // A handler that maps the URL itself must not reach a private folder either.
+        let p = ctx.request.path();
+        let sent = p.starts_with("/js/") && {
+            let file = ctx.request.map_path(&p);
+            file.is_file() && ctx.response.transmit_file(file).is_ok()
+        };
+        if !sent {
+            ctx.response.status_code = 404;
+        }
+    });
+    let get = |p: &str| request(h.local_addr(), format!("GET {p} HTTP/1.1\r\nHost: t\r\n\r\n").as_bytes());
+
+    assert_eq!(get("/js/site.js").text(), "ok");
+    assert_eq!(get("/.well-known/token").text(), "ok");
+    let mut paths: Vec<String> = ["/.env", "/.git/config", "/js/.hidden.js", "/js/%2ehidden.js", "/%2egit/config"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    for up in ["..%2f", "%2e%2e/", "../", "..%5c", "%2e%2e%5c", "..%20/", "...%2f", "%2f..%2f"] {
+        paths.push(format!("/js/{up}app_data/config.json"));
+        paths.push(format!("/js/{up}{up}app_data/config.json"));
+    }
+    for p in paths {
+        let r = get(&p);
+        assert_eq!(r.status, 404, "{p}");
+        assert!(!r.text().contains("SECRET"), "{p}");
+    }
+    h.stop();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn idle_connections_do_not_hold_workers() {
     let mut o = test_options();
     o.workers = 2;

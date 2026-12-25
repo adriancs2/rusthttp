@@ -243,6 +243,8 @@ impl HttpRequest {
     /// Maps `~/App_Data/x.db` or `/App_Data/x.db` to a path under the content root.
     ///
     /// `..`, drive prefixes and absolute segments are dropped, so the result stays inside.
+    /// It does not know which of your folders are private: serve public files from
+    /// `static_root`, a folder that holds nothing else.
     pub fn map_path(&self, virtual_path: &str) -> PathBuf {
         let rel = virtual_path
             .trim_start_matches('~')
@@ -250,7 +252,13 @@ impl HttpRequest {
         let mut out = self.content_root.clone();
         for comp in Path::new(rel).components() {
             if let Component::Normal(seg) = comp {
-                out.push(seg);
+                let s = seg.to_string_lossy();
+                // Pushing "D:" would replace the whole path, and Windows strips trailing dots
+                // and spaces, so ".. " must not get through either.
+                let drive = cfg!(windows) && s.contains(':');
+                if !drive && !s.trim_end_matches(['.', ' ']).is_empty() {
+                    out.push(seg);
+                }
             }
         }
         out
