@@ -352,6 +352,11 @@ fn static_files_etag_and_range() {
     assert_eq!(r.text(), "2345");
     assert!(r.head.contains("Content-Range: bytes 2-5/10"));
 
+    for (tag, status) in [(etag.as_str(), 206), ("\"stale\"", 200)] {
+        let raw = format!("GET /css/site.css HTTP/1.1\r\nHost: t\r\nRange: bytes=2-5\r\nIf-Range: {tag}\r\n\r\n");
+        assert_eq!(request(addr, raw.as_bytes()).status, status, "If-Range: {tag}");
+    }
+
     let r = request(addr, b"GET /css/site.css HTTP/1.1\r\nHost: t\r\nRange: bytes=50-\r\n\r\n");
     assert_eq!(r.status, 416);
 

@@ -83,7 +83,13 @@ pub fn serve_file(ctx: &mut HttpContext, file: &Path) -> io::Result<()> {
 
     let if_none_match = ctx.request.header("if-none-match").map(str::to_string);
     let if_modified_since = ctx.request.header("if-modified-since").map(str::to_string);
-    let range = ctx.request.header("range").map(str::to_string);
+    // If-Range with an outdated validator: the client's part belongs to another version of the
+    // file, so everything is sent.
+    let current = match ctx.request.header("if-range").map(str::trim) {
+        Some(v) => v == etag || v == last_modified,
+        None => true,
+    };
+    let range = ctx.request.header("range").filter(|_| current).map(str::to_string);
 
     let resp = &mut ctx.response;
     resp.content_type = content_type_for(file).to_string();
