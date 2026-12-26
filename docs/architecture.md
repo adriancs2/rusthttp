@@ -72,9 +72,12 @@ src/
     repo/                    <-- HTTP-free core: data access and business rules
         books.rs
         login_sessions.rs
-wwwroot/                     <-- served as static files
-    css/  site.css, books.css, components/book-picker.css
-    js/   site.js,  books.js,  components/book-picker.js
+wwwroot/                     <-- single static root (served only for /assets/)
+    assets/                  <-- all public static folders live under /assets/
+        css/    site.css, books.css, components/book-picker.css
+        js/     site.js,  books.js,  components/book-picker.js
+        images/ favicon.ico, logo.png
+        acc/    (optional per-module subfolders: css/, js/, images/)
 App_Data/                    <-- databases, uploads: never under wwwroot
 ```
 
@@ -93,32 +96,48 @@ pub struct Book {
 
 ## 3. Entry point and routing
 
-`main.rs` starts the server and holds the router. Static files are served from `wwwroot` before `route()` runs, so the router only sees dynamic requests.
+`main.rs` starts the server and holds the router. Put **all** public static files (shared and per-module `css/`, `js/`, `images/`) inside one `/assets/` folder (`wwwroot/assets/`) and handle them with a **single `if` check** at the top of `route()`. Dynamic requests then skip filesystem lookups completely and go straight to `match path`.
 
 ```rust
 fn main() -> std::io::Result<()> {
     engine::config::init();
 
     let mut options = ServerOptions::new("127.0.0.1:8080");
-    options.static_root = Some("wwwroot".into()); // css, js, images: served before route()
-    options.server_header = None;                  // no platform fingerprint
+    options.server_header = None; // no platform fingerprint
     options.log = Some(default_log);
 
     HttpServer::bind(options)?.run(route)
 }
 
-/// The application's single entry point: every dynamic request passes through here.
+/// The application's single entry point: every request passes through here.
 fn route(ctx: &mut HttpContext) {
-    AppSession::restore(ctx); // ssid -> RAM, else lsid -> persistent login
-
     let path = ctx.request.path().to_ascii_lowercase();
     let path = path.trim_end_matches('/');
 
+    // 1. Single static file branch: all public folders live under /assets/
+    if path.starts_with("/assets/") {
+        let has_version = ctx.request.query_string().get("v").is_some();
+        ctx.response.cache_control = Some(
+            if has_version { "public, max-age=31536000, immutable" } else { "public, no-cache" }.to_string(),
+        );
+        if !rusthttp::web::static_files::try_serve(ctx, std::path::Path::new("wwwroot")) {
+            rh::not_found_page::handle(ctx);
+        }
+        return;
+    }
+
+    // 2. Restore session for dynamic routes
+    AppSession::restore(ctx); // ssid -> RAM, else lsid -> persistent login
+
+    // 3. Application route match
     match path {
         "" | "/home" => rh::home_page::handle(ctx),
         "/login" => rh::login_page::handle(ctx),
         "/books" => rh::book_page::handle(ctx),
         "/bookapi" => rh::book_api::handle(ctx),
+        "/favicon.ico" => {
+            let _ = rusthttp::web::static_files::serve_file(ctx, std::path::Path::new("wwwroot/assets/images/favicon.ico"));
+        }
         _ => {
             // Prefix routes for parameterised URLs (path segments, not query strings)
             if let Some(id) = path.strip_prefix("/book/") {
@@ -133,9 +152,10 @@ fn route(ctx: &mut HttpContext) {
 }
 ```
 
+* **Why one `/assets/` folder and one `if` check?** Grouping `css/`, `js/`, `images/`, and module folders (`acc/js/`, `hostel/css/`, etc.) under `wwwroot/assets/` means every dynamic request does **1 prefix check** (and zero disk `stat` calls), keeps one clear security boundary, and maps to a single `location /assets/` rule in Nginx or a CDN.
 * **Normalise once:** lowercase and trim the trailing slash, so `/Books/` and `/books` are the same route. (Skip lowercasing if a path segment is case-sensitive.)
 * **Parameters in the path, not the query string**, for page URLs: `/book/42` rather than `/book?id=42`.
-* **Code before and after the `match`** is the place for work every request needs: restoring the session before, and the caching decision after.
+* **Code before and after the `match`** is the place for work every request needs: static assets and session restore before, and the caching decision after.
 * For method matching, captured segments and sub-routers, see [README §3](../README.md#3-routing-yours-by-design).
 
 ---
@@ -342,8 +362,8 @@ impl PageTemplate {
         let title = html_encode(&self.title);
         let description = html_attribute_encode(&self.description);
         let body_class = html_attribute_encode(&self.body_class);
-        let site_css = static_asset::css(ctx, "/css/site.css");
-        let site_js = static_asset::script(ctx, "/js/site.js");
+        let site_css = static_asset::css(ctx, "/assets/css/site.css");
+        let site_js = static_asset::script(ctx, "/assets/js/site.js");
         let nav = match AppSession::user(ctx) {
             Some(u) => format!(r#"<a href="/books">My books</a> <span>{}</span>"#, html_encode(&u.display_name)),
             None => r#"<a href="/login">Sign in</a>"#.to_string(),
@@ -384,7 +404,7 @@ pub fn handle(ctx: &mut HttpContext) {
         title: "Home".to_string(),
         description: "Welcome".to_string(),
         body_class: "page-home".to_string(),
-        extra_head: static_asset::css(ctx, "/css/home.css"),
+        extra_head: static_asset::css(ctx, "/assets/css/home.css"),
         ..Default::default()
     };
     let body = r#"
@@ -413,8 +433,8 @@ pub fn script(ctx: &HttpContext, path: &str) -> String {
 pub fn component(ctx: &HttpContext, name: &str) -> String {
     format!(
         "{}\n{}",
-        css(ctx, &format!("/css/components/{name}.css")),
-        script(ctx, &format!("/js/components/{name}.js"))
+        css(ctx, &format!("/assets/css/components/{name}.css")),
+        script(ctx, &format!("/assets/js/components/{name}.js"))
     )
 }
 
@@ -446,9 +466,9 @@ fn version(ctx: &HttpContext, path: &str) -> u64 {
    ```
 2. **Behaviour in external files**, loaded with `static_asset::script`.
 3. **File scope:**
-   * `site.js`: app-wide behaviour; guard element lookups (`if (!el) return;`) because it runs on every page.
-   * `/js/<page>.js`: one page's behaviour.
-   * `/js/components/<name>.js`: reusable widgets. Expose a constructor, take data through an `options` object, query only inside the mount element, provide `destroy()`.
+   * `/assets/js/site.js`: app-wide behaviour; guard element lookups (`if (!el) return;`) because it runs on every page.
+   * `/assets/js/<page>.js`: one page's behaviour.
+   * `/assets/js/components/<name>.js`: reusable widgets. Expose a constructor, take data through an `options` object, query only inside the mount element, provide `destroy()`.
 4. **Timing.** Data islands come before the scripts that read them. Scripts are emitted with `defer`, or wait for `DOMContentLoaded`.
 5. **Print documents.** A route whose output is meant for printing or PDF generation should be complete, static HTML with no JavaScript, so printing never depends on script timing.
 
@@ -456,9 +476,9 @@ fn version(ctx: &HttpContext, path: &str) -> u64 {
 
 ## 9. CSS organisation
 
-1. **App-wide** `/css/site.css`: reset, layout, colours, navigation bar, footer.
-2. **Page** `/css/<page>.css`: scoped under the page's body class, e.g. `.page-books .card { ... }`.
-3. **Component** `/css/components/<name>.css`: scoped by a component prefix, e.g. `.bookpicker-item`.
+1. **App-wide** `/assets/css/site.css`: reset, layout, colours, navigation bar, footer.
+2. **Page** `/assets/css/<page>.css`: scoped under the page's body class, e.g. `.page-books .card { ... }`.
+3. **Component** `/assets/css/components/<name>.css`: scoped by a component prefix, e.g. `.bookpicker-item`.
 4. **Dynamic values** as CSS custom properties in a small inline block (`<style>:root {{ --brand: #E0F3EF; }}</style>` inside `format!`); the rules themselves stay in `.css` files.
 5. **Print documents:** a self-contained `<style>` block in `<head>` instead of external files, so headless printing doesn't wait on extra requests. Normal pages keep using versioned external CSS.
 
@@ -692,10 +712,9 @@ HTTP request
   ▼
 rusthttp server: parse, limits, keep-alive (see connection-handling.md)
   │
-  ├──► static file under wwwroot?  ──yes──► served directly (ETag / 304 / ranges)
-  │
-  ▼
 route(ctx)                                              src/main.rs
+  │
+  ├──► Static files (single check: /assets/ -> try_serve under wwwroot + ETag / 304 / ranges)
   │
   ├──► AppSession::restore(ctx)        ssid → RAM; else lsid → database → new ssid
   │
